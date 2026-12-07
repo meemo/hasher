@@ -1,77 +1,57 @@
+# Example configuration for hasher.
+#
+# A config file is optional. By default ./config.toml is used if it exists;
+# pass another with --config-file. Command line options always win.
+
 [database]
-# `myhashes.db` can be changed if you wish.
+# An SQLite file (created on first use)...
 db_string = "sqlite://myhashes.db"
+# ...or a server. Setting the HASHER_DB environment variable instead keeps
+# the password out of this file.
+# db_string = "postgres://user:password@localhost/archive"
+# db_string = "mysql://user:password@localhost/archive"
+
+# The table is created, and gains a column per algorithm, as needed.
 table_name = "hashes"
 
+# Which algorithms to compute. `hasher algorithms` lists every name.
+# Leave the section out for the default set shown here.
 [hashes]
 crc32 = true
-md2 = false
-md4 = false
 md5 = true
 sha1 = true
-sha224 = false
 sha256 = true
-sha384 = false
-sha512 = false
-sha3_224 = false
-sha3_256 = false
-sha3_384 = false
-sha3_512 = false
-keccak224 = false
-keccak256 = false
-keccak384 = false
-keccak512 = false
-blake2s256 = false
-blake2b512 = false
-belt_hash = false
-whirlpool = false
-tiger = false
-tiger2 = false
-streebog256 = false
-streebog512 = false
-ripemd128 = false
-ripemd160 = false
-ripemd256 = false
-ripemd320 = false
-fsb160 = false
-fsb224 = false
-fsb256 = false
-fsb384 = false
-fsb512 = false
-sm3 = false
-gost94_cryptopro = false
-gost94_test = false
-gost94_ua = false
-gost94_s2015 = false
-groestl224 = false
-groestl256 = false
-groestl384 = false
-groestl512 = false
-shabal192 = false
-shabal224 = false
-shabal256 = false
-shabal384 = false
-shabal512 = false
+# sha512 = true
+# sha3_256 = true
+# blake2b512 = true
+# blake3 = true
+# xxh3_64 = true
+# crc32c = true
 
-# Command line option defaults
-# All options can be specified here and will be used as defaults
-# Command line arguments will always override these settings
+# Extendable-output functions take an output length in bits as a suffix.
+# shake256 = true           # default length (512 bits)
+# shake256_1024 = true
+# blake3_512 = true
+
+# Defaults for the command line options of the same names.
 [options]
-# fail_fast = true                # Stop after encountering an error 
-# silent_failures = true          # Silence error messages 
-# retry_count = 5                 # Number of retries for operations (default: 3)
-# retry_delay = 10                # Delay in seconds between retries (default: 5)
-# sql_only = true                 # Only output to SQLite database
-# json_only = true                # Only output to JSON
 pretty_json = true                # Pretty print the JSON output
-# use_wal = true                  # Use sqlite Write Ahead Logging
-# max_depth = 50                  # Maximum number of directories to traverse (default: 30)
+# sql_only = true                 # Only write to the database
+# json_only = true                # Only print JSON
+# dry_run = true                  # Store and copy nothing
+# jobs = 4                        # Files to process at once (default: 1)
+# decompress = true               # Hash the contents of .gz files
+# max_depth = 50                  # Maximum directory depth (default: 30)
 # no_follow_symlinks = true       # Do not follow symlinks
-# breadth_first = true            # Hash top level directory files first
-# dry_run = true                  # Run without actually saving anything
-# compress = true                 # Compress files when writing to disk
-# compression_level = 9           # Compression level (1-9, default: 6)
-# hash_compressed = true          # Hash the compressed file instead of uncompressed
-# decompress = true               # Decompress files before hashing
-# hash_both = true                # Hash both compressed and decompressed content
-# hash_uncompressed = true        # Always hash uncompressed content
+# breadth_first = true            # A directory's files before its subdirectories
+# fail_fast = true                # Stop at the first error
+# silent_failures = true          # No per-file error and skip messages
+# use_wal = true                  # SQLite write-ahead logging
+
+# Options of single commands
+# mismatches_only = true          # verify: only report files that fail
+# store_source_path = true        # copy: record the source path, not the destination
+# skip_existing = true            # copy: leave destination files that hold the same data
+# no_hash_existing = true         # copy: with skip_existing, compare sizes only
+# read_back = true                # copy: read each copy back from the disk and compare
+# no_sync = true                  # copy: do not wait for copies to reach the disk

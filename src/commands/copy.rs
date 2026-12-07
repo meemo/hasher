@@ -1,553 +1,401 @@
-use std::fs::File;
-use std::io::{BufReader, BufWriter, Read};
+//! `hasher copy`: copy files, hashing the bytes as they are written.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Seek, SeekFrom};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
-use log::{debug, error, info};
+use hasher::{Algorithm, Digests, Hasher};
 use serde_json::json;
-use sqlx::Connection;
-use walkdir::WalkDir;
 
-use crate::compression::{self, CompressionAlgorithm};
-use crate::configuration::{Config, HasherCopyArgs};
-use crate::database::insert_single_hash;
-use crate::utils::Error;
-use hasher::{HashConfig, Hasher};
+use super::{
+    emit, hash_open, is_gzip, open_for_writing, print_json, recorded, walk, Exclusions, Opener,
+    Tally,
+};
+use crate::cli::CopyArgs;
+use crate::config::Settings;
+use crate::error::{failure, Failure, Result};
+use crate::pool;
 
-fn output_json(file_path: &Path, file_size: usize, hashes: &[(&str, Vec<u8>)], pretty: bool) {
-    let mut hash_map = serde_json::Map::new();
-    hash_map.insert(
-        "file_path".to_string(),
-        json!(file_path.display().to_string()),
-    );
-    hash_map.insert("file_size".to_string(), json!(file_size));
-
-    for (hash_name, hash_data) in hashes {
-        hash_map.insert(hash_name.to_string(), json!(hex::encode(hash_data)));
-    }
-
-    let output = if pretty {
-        serde_json::to_string_pretty(&hash_map)
-    } else {
-        serde_json::to_string(&hash_map)
-    }
-    .unwrap();
-
-    println!("{}", output);
+enum Outcome {
+    Copied {
+        path: PathBuf,
+        size: u64,
+        digests: Digests,
+    },
+    Skipped {
+        path: PathBuf,
+        reason: &'static str,
+    },
 }
 
-fn output_skip_json(path: &Path, reason: &str, pretty: bool) {
-    let mut skip_map = serde_json::Map::new();
-    skip_map.insert("status".to_string(), json!("skipped"));
-    skip_map.insert("file_path".to_string(), json!(path.display().to_string()));
-    skip_map.insert("reason".to_string(), json!(reason));
+type Job = std::result::Result<(PathBuf, PathBuf), String>;
 
-    let output = if pretty {
-        serde_json::to_string_pretty(&skip_map)
-    } else {
-        serde_json::to_string(&skip_map)
-    }
-    .unwrap();
+pub fn run(mut args: CopyArgs, settings: &Settings) -> Result<Tally> {
+    settings.command_defaults.apply_to_copy(&mut args);
+    let source_meta =
+        fs::metadata(&args.source).map_err(|e| failure!("{}: {e}", args.source.display()))?;
+    let mut db = open_for_writing(settings)?;
+    let exclude = Exclusions::of(&db);
+    let roots = [args.source.clone()];
+    let opener = Opener::new(&roots, settings);
 
-    println!("{}", output);
-}
-
-async fn process_hash_results(
-    path: &Path,
-    file_size: usize,
-    hashes: &[(&str, Vec<u8>)],
-    args: &HasherCopyArgs,
-    config: &Config,
-    db_conn: &mut Option<sqlx::SqliteConnection>,
-) -> Result<(), Error> {
-    let do_sql = !args.hash_options.json_only;
-    let do_json = !args.hash_options.sql_only;
-
-    if do_sql {
-        if let Some(conn) = db_conn {
-            insert_single_hash(config, path, file_size, hashes, conn).await?;
-        }
-    }
-
-    if do_json {
-        output_json(path, file_size, hashes, args.hash_options.pretty_json);
-    }
-
-    Ok(())
-}
-
-fn get_file_data(path: &Path) -> Result<(bool, Vec<u8>), Error> {
-    // Get initial metadata for size check and later comparison
-    let initial_metadata = std::fs::metadata(path)?;
-
-    let mut file = BufReader::new(File::open(path)?);
-    let mut data = Vec::new();
-    file.read_to_end(&mut data)?;
-
-    // Check if file changed during read
-    let final_metadata = std::fs::metadata(path)?;
-    if initial_metadata.modified()? != final_metadata.modified()?
-        || initial_metadata.len() != final_metadata.len()
-    {
-        return Err(Error::FileChanged);
-    }
-
-    let compressor = compression::get_compressor(compression::CompressionType::Gzip, 6);
-    let is_compressed = compressor.is_compressed_path(path);
-
-    if is_compressed {
-        // Verify it's actually a gzip file by trying to decompress
-        match compression::decompress_bytes(&data, compression::CompressionType::Gzip) {
-            Ok(decompressed) => Ok((true, decompressed)),
-            Err(_) => Err(Error::Config("Invalid gzip file".to_string())),
-        }
-    } else {
-        Ok((false, data))
-    }
-}
-
-fn file_existing(
-    source: &Path,
-    dest: &Path,
-    args: &HasherCopyArgs,
-    _config: &Config,
-) -> Result<bool, Error> {
-    if !args.skip_existing {
-        return Ok(false);
-    }
-
-    if !dest.exists() {
-        return Ok(false);
-    }
-
-    // Get initial metadata to detect changes during comparison
-    let initial_source_meta = std::fs::metadata(source)?;
-    let initial_dest_meta = std::fs::metadata(dest)?;
-
-    // Handle symlinks consistently
-    if initial_source_meta.file_type().is_symlink() != initial_dest_meta.file_type().is_symlink() {
-        debug!("Symlink status mismatch between source and destination");
-        return Ok(false);
-    }
-
-    let compressor = compression::get_compressor(
-        compression::CompressionType::Gzip,
-        args.hash_options.compression_level,
-    );
-    let source_compressed = compressor.is_compressed_path(source);
-    let dest_compressed = compressor.is_compressed_path(dest);
-
-    // Ensure source file exists before trying to read it
-    if !source.exists() {
-        return Err(Error::Config(format!(
-            "Source file does not exist: {}",
-            source.display()
-        )));
-    }
-
-    let source_data = if (source_compressed && args.hash_options.decompress)
-        || (source_compressed && args.hash_options.hash_uncompressed)
-    {
-        let compressed = std::fs::read(source)?;
-        compression::decompress_bytes(&compressed, compression::CompressionType::Gzip)?
-    } else if !source_compressed && args.hash_options.hash_compressed {
-        let data = std::fs::read(source)?;
-        compression::compress_bytes(
-            &data,
-            compression::CompressionType::Gzip,
-            args.hash_options.compression_level,
-        )
-        .map_err(Error::from)?
-    } else {
-        std::fs::read(source)?
-    };
-
-    // Double-check destination exists before trying to read it
-    if !dest.exists() {
-        debug!(
-            "Destination file disappeared after initial check: {}",
-            dest.display()
-        );
-        return Ok(false);
-    }
-
-    let dest_data = if (dest_compressed && args.hash_options.decompress)
-        || (dest_compressed && args.hash_options.hash_uncompressed)
-    {
-        let compressed = std::fs::read(dest)?;
-        compression::decompress_bytes(&compressed, compression::CompressionType::Gzip)?
-    } else if !dest_compressed && args.hash_options.hash_compressed {
-        let data = std::fs::read(dest)?;
-        compression::compress_bytes(
-            &data,
-            compression::CompressionType::Gzip,
-            args.hash_options.compression_level,
-        )
-        .map_err(Error::from)?
-    } else {
-        std::fs::read(dest)?
-    };
-
-    // Verify files haven't changed during comparison
-    let final_source_meta = std::fs::metadata(source)?;
-    let final_dest_meta = std::fs::metadata(dest)?;
-
-    if initial_source_meta.modified()? != final_source_meta.modified()?
-        || initial_source_meta.len() != final_source_meta.len()
-        || initial_dest_meta.modified()? != final_dest_meta.modified()?
-        || initial_dest_meta.len() != final_dest_meta.len()
-    {
-        return Err(Error::FileChanged);
-    }
-
-    // If sizes don't match, we should copy
-    if source_data.len() != dest_data.len() {
-        debug!(
-            "Size mismatch: source={}, dest={}",
-            source_data.len(),
-            dest_data.len()
-        );
-        return Ok(false);
-    }
-
-    // If hash comparison is disabled, we can skip at this point
-    if args.no_hash_existing {
-        if !args.hash_options.silent_failures {
-            output_skip_json(dest, "size match", args.hash_options.pretty_json);
-        } else {
-            info!("Skipping existing file (size match): {}", dest.display());
-        }
-        return Ok(true);
-    }
-
-    // Compare hashes using SHA256
-    let mut source_hasher = Hasher::new(HashConfig {
-        sha256: true,
-        ..Default::default()
-    });
-    let mut dest_hasher = Hasher::new(HashConfig {
-        sha256: true,
-        ..Default::default()
-    });
-
-    let source_hashes = source_hasher.hash_single_buffer(&source_data)?;
-    let dest_hashes = dest_hasher.hash_single_buffer(&dest_data)?;
-
-    let source_sha256 = source_hashes
-        .iter()
-        .find(|(name, _)| *name == "sha256")
-        .map(|(_, hash)| hash);
-    let dest_sha256 = dest_hashes
-        .iter()
-        .find(|(name, _)| *name == "sha256")
-        .map(|(_, hash)| hash);
-
-    if let (Some(source_hash), Some(dest_hash)) = (source_sha256, dest_sha256) {
-        if source_hash == dest_hash {
-            if !args.hash_options.silent_failures {
-                output_skip_json(dest, "hash match", args.hash_options.pretty_json);
-            } else {
-                info!("Skipping existing file (hash match): {}", dest.display());
-            }
-            return Ok(true);
-        }
-        debug!("Hash mismatch between source and destination");
-    }
-
-    Ok(false)
-}
-
-async fn _hash_file(
-    path: &Path,
-    hasher: &mut Hasher,
-    args: &HasherCopyArgs,
-    config: &Config,
-    db_conn: &mut Option<sqlx::SqliteConnection>,
-) -> Result<(), Error> {
-    match hasher.hash_file(path) {
-        Ok((file_size, hashes)) => {
-            process_hash_results(path, file_size, &hashes, args, config, db_conn).await?;
-            Ok(())
-        }
-        Err(e) => {
-            if !args.hash_options.fail_fast {
-                error!("Failed to hash {}: {}", path.display(), e);
-                Ok(())
-            } else {
-                Err(Error::from(e))
-            }
-        }
-    }
-}
-
-async fn _hash_compressed_file(
-    source: &Path,
-    hasher: &mut Hasher,
-    args: &HasherCopyArgs,
-    config: &Config,
-    db_conn: &mut Option<sqlx::SqliteConnection>,
-) -> Result<(), Error> {
-    // Hash compressed state
-    _hash_file(source, hasher, args, config, db_conn).await?;
-
-    // Hash decompressed state
-    if let Ok((_, data)) = get_file_data(source) {
-        match hasher.hash_single_buffer(&data) {
-            Ok(hashes) => {
-                process_hash_results(source, data.len(), &hashes, args, config, db_conn).await?;
-            }
-            Err(e) => {
-                if !args.hash_options.fail_fast {
-                    error!(
-                        "Failed to hash decompressed data for {}: {}",
-                        source.display(),
-                        e
-                    );
-                } else {
-                    return Err(Error::from(e));
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn get_final_dest(dest: &Path, args: &HasherCopyArgs) -> PathBuf {
-    let compressor = compression::get_compressor(
-        compression::CompressionType::Gzip,
-        args.hash_options.compression_level,
-    );
-
-    if args.hash_options.compress {
-        // Don't append .gz if the file is already compressed
-        if !compressor.is_compressed_path(dest) {
-            return dest.with_extension(format!(
-                "{}{}",
-                dest.extension().unwrap_or_default().to_string_lossy(),
-                compressor.extension()
+    let jobs: Box<dyn Iterator<Item = Job> + Send + '_> = if source_meta.is_dir() {
+        // Copying a directory into itself would copy its own output.
+        let source = fs::canonicalize(&args.source)?;
+        if resolve(&args.destination)?.starts_with(&source) {
+            return Err(failure!(
+                "destination {} is inside the source directory",
+                args.destination.display()
             ));
         }
-    } else if args.hash_options.decompress {
-        // Remove .gz extension if file is compressed
-        if compressor.is_compressed_path(dest) {
-            // Get the extension without the .gz
-            if let Some(ext) = dest.extension() {
-                let ext_str = ext.to_string_lossy();
-                if ext_str == "gz" {
-                    // No extension before .gz
-                    return dest.with_extension("");
-                } else if ext_str.ends_with(".gz") {
-                    // Has extension before .gz (e.g., .tar.gz)
-                    let base_ext = ext_str.trim_end_matches(".gz");
-                    if !base_ext.is_empty() {
-                        return dest.with_extension(base_ext);
+        Box::new(walk(&roots, settings, &exclude).map(|item| {
+            let path = item?;
+            let relative = path
+                .strip_prefix(&args.source)
+                .map_err(|_| format!("{}: outside the source directory", path.display()))?;
+            let destination = args.destination.join(relative);
+            Ok((path, destination))
+        }))
+    } else {
+        let destination = match args.source.file_name() {
+            Some(name) if args.destination.is_dir() => args.destination.join(name),
+            _ => args.destination.clone(),
+        };
+        Box::new(std::iter::once(Ok((args.source.clone(), destination))))
+    };
+
+    let threads = settings.threads_per_file();
+    let mut tally = Tally::default();
+    let mut skipped = 0u64;
+    let mut fatal: Option<Failure> = None;
+
+    pool::run(
+        settings.jobs,
+        jobs,
+        |job| {
+            let (source, destination) = job?;
+            copy_file(&source, &destination, &args, settings, &opener, threads)
+                .map_err(|e| format!("{} -> {}: {e}", source.display(), destination.display()))
+        },
+        |result: std::result::Result<Outcome, String>| {
+            let done = match result {
+                Ok(Outcome::Copied {
+                    path,
+                    size,
+                    digests,
+                }) => {
+                    tally.succeeded += 1;
+                    emit(settings, &mut db, &recorded(&path), size, &digests)
+                }
+                Ok(Outcome::Skipped { path, reason }) => {
+                    skipped += 1;
+                    if settings.silent_failures || settings.sql_only {
+                        log::info!("skipped {} ({reason})", path.display());
+                        Ok(())
+                    } else {
+                        let note = json!({
+                            "status": "skipped",
+                            "file_path": recorded(&path),
+                            "reason": reason,
+                        });
+                        print_json(&note, settings.pretty_json)
                     }
                 }
-            }
-        }
-    }
-    dest.to_path_buf()
-}
-
-fn copy_file(source: &Path, dest: &Path, args: &HasherCopyArgs) -> Result<(), Error> {
-    let compressor = compression::get_compressor(
-        compression::CompressionType::Gzip,
-        args.hash_options.compression_level,
-    );
-    let source_compressed = compressor.is_compressed_path(source);
-
-    if args.hash_options.compress && !source_compressed {
-        // Compress uncompressed source
-        let source_data = std::fs::read(source)?;
-        let compressed = compression::compress_bytes(
-            &source_data,
-            compression::CompressionType::Gzip,
-            args.hash_options.compression_level,
-        )
-        .map_err(Error::from)?;
-        std::fs::write(dest, compressed)?;
-    } else if args.hash_options.decompress && source_compressed {
-        // Decompress compressed source
-        let compressed = std::fs::read(source)?;
-        let decompressed =
-            compression::decompress_bytes(&compressed, compression::CompressionType::Gzip)?;
-        std::fs::write(dest, decompressed)?;
-    } else {
-        // Direct copy
-        let mut reader = BufReader::new(File::open(source)?);
-        let mut writer = BufWriter::new(File::create(dest)?);
-        std::io::copy(&mut reader, &mut writer)?;
-    }
-    Ok(())
-}
-
-async fn hash_file_based_on_options(
-    source: &Path,
-    final_dest: &Path,
-    args: &HasherCopyArgs,
-    config: &Config,
-    db_conn: &mut Option<sqlx::SqliteConnection>,
-) -> Result<(), Error> {
-    let mut hasher = Hasher::new(HashConfig::from(&config.hashes));
-    let compressor = compression::get_compressor(compression::CompressionType::Gzip, 6);
-    let is_compressed = compressor.is_compressed_path(source);
-
-    if args.hash_options.hash_both {
-        if is_compressed {
-            _hash_compressed_file(source, &mut hasher, args, config, db_conn).await?;
-        } else {
-            let path_to_hash = if args.store_source_path {
-                source
-            } else {
-                final_dest
+                Err(message) => {
+                    tally.failed += 1;
+                    if settings.fail_fast {
+                        Err(Failure(message))
+                    } else {
+                        if !settings.silent_failures {
+                            log::error!("{message}");
+                        }
+                        Ok(())
+                    }
+                }
             };
-            _hash_file(path_to_hash, &mut hasher, args, config, db_conn).await?;
-        }
-    } else if args.hash_options.hash_uncompressed && is_compressed {
-        // Handle compressed source when hash_uncompressed is set
-        // Get the file data and decompress it
-        if let Ok((_, data)) = get_file_data(source) {
-            match hasher.hash_single_buffer(&data) {
-                Ok(hashes) => {
-                    let path_to_store = if args.store_source_path {
-                        source
-                    } else {
-                        final_dest
-                    };
-                    process_hash_results(path_to_store, data.len(), &hashes, args, config, db_conn)
-                        .await?;
-                }
+            match done {
+                Ok(()) => ControlFlow::Continue(()),
                 Err(e) => {
-                    if !args.hash_options.fail_fast {
-                        error!(
-                            "Failed to hash decompressed data for {}: {}",
-                            source.display(),
-                            e
-                        );
-                    } else {
-                        return Err(Error::from(e));
-                    }
+                    fatal = Some(e);
+                    ControlFlow::Break(())
                 }
             }
-        }
-    } else {
-        let path_to_hash = if args.store_source_path {
-            source
-        } else if args.hash_options.hash_compressed {
-            final_dest
-        } else {
-            source
-        };
-        _hash_file(path_to_hash, &mut hasher, args, config, db_conn).await?;
-    }
+        },
+    );
 
-    Ok(())
+    if let Some(db) = &mut db {
+        db.commit()?;
+    }
+    if let Some(e) = fatal {
+        return Err(e);
+    }
+    log::info!(
+        "copied {} files, skipped {skipped}, {} failed",
+        tally.succeeded,
+        tally.failed
+    );
+    Ok(tally)
 }
 
-async fn copy_and_hash_file(
+fn copy_file(
     source: &Path,
-    dest: &Path,
-    args: &HasherCopyArgs,
-    config: &Config,
-    db_conn: &mut Option<sqlx::SqliteConnection>,
-) -> Result<(), Error> {
-    if args.hash_options.dry_run {
-        return Ok(());
-    }
+    destination: &Path,
+    args: &CopyArgs,
+    settings: &Settings,
+    opener: &Opener,
+    threads: usize,
+) -> std::result::Result<Outcome, hasher::Error> {
+    let input = opener.open(source)?;
+    let before = input.metadata()?;
+    let recorded = if args.store_source_path {
+        source
+    } else {
+        destination
+    };
 
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-
-    let final_dest = get_final_dest(dest, args);
-
-    if file_existing(source, &final_dest, args, config)? {
-        return Ok(());
-    }
-
-    copy_file(source, &final_dest, args)?;
-    hash_file_based_on_options(source, &final_dest, args, config, db_conn).await?;
-
-    Ok(())
-}
-
-async fn copy_directory(
-    base_source: &Path,
-    base_dest: &Path,
-    args: &HasherCopyArgs,
-    config: &Config,
-    db_conn: &mut Option<sqlx::SqliteConnection>,
-) -> Result<u64, Error> {
-    let mut copied_count = 0;
-
-    for entry in WalkDir::new(base_source)
-        .min_depth(0)
-        .max_depth(args.hash_options.max_depth)
-        .follow_links(!args.hash_options.no_follow_symlinks)
-        .contents_first(!args.hash_options.breadth_first)
-        .sort_by_file_name()
-    {
-        let entry = entry?;
-        let path = entry.path();
-
-        if path.is_file() {
-            let rel_path = path
-                .strip_prefix(base_source)
-                .map_err(|_| Error::Config("Failed to strip prefix".to_string()))?;
-            let dest_path = base_dest.join(rel_path);
-
-            if let Err(e) = copy_and_hash_file(path, &dest_path, args, config, db_conn).await {
-                let err_msg = format!("Failed to copy {}: {}", path.display(), e);
-                if !args.hash_options.fail_fast {
-                    error!("{}", err_msg);
-                    continue;
-                }
-                return Err(e);
+    if let Ok(existing) = fs::metadata(destination) {
+        if existing.is_dir() {
+            return Err(io::Error::other("destination is a directory").into());
+        }
+        if fs::canonicalize(source)? == fs::canonicalize(destination)? {
+            return Err(io::Error::other("source and destination are the same file").into());
+        }
+        if args.skip_existing && existing.is_file() {
+            if let Some(reason) = same_contents(source, destination, args.no_hash_existing)? {
+                return Ok(Outcome::Skipped {
+                    path: destination.to_path_buf(),
+                    reason,
+                });
             }
-            copied_count += 1;
         }
     }
 
-    Ok(copied_count)
-}
+    // With --decompress the recorded hash is of a .gz file's contents, as
+    // `hash` and `verify` have it, which takes a separate pass. Otherwise
+    // the bytes are hashed on their way to the destination.
+    let hash_contents = settings.decompress && is_gzip(source);
+    let check_only = [Algorithm::parse("sha256")?];
+    let algorithms = match (hash_contents, args.read_back) {
+        (false, _) => &settings.algorithms[..],
+        // Reading back needs something to compare.
+        (true, true) => &check_only[..],
+        (true, false) => &[][..],
+    };
+    let mut hasher = Hasher::new(algorithms.iter().cloned()).with_threads(threads);
 
-pub async fn execute(args: HasherCopyArgs, config: &Config) -> Result<(), Error> {
-    let source = &args.source;
-    let dest = &args.destination;
+    let (mut size, mut digests) = if settings.dry_run {
+        let result = hasher.hash_reader(&input)?;
+        ensure_unchanged(&input, &before, result.0)?;
+        result
+    } else {
+        // Reading back is pointless before the data has reached the disk.
+        let sync = args.read_back || !args.no_sync;
+        write_atomically(
+            &mut hasher,
+            &input,
+            &before,
+            destination,
+            sync,
+            args.read_back,
+        )?
+    };
 
-    if !source.exists() {
-        return Err(Error::Config("Source path does not exist".to_string()));
+    if hash_contents {
+        // The same open file again, not whatever the path names by now.
+        (&input).seek(SeekFrom::Start(0))?;
+        let mut hasher = Hasher::new(settings.algorithms.iter().cloned()).with_threads(threads);
+        (size, digests) = hash_open(&mut hasher, &input, source, true)?;
     }
 
-    let mut db_conn = if !args.hash_options.json_only {
-        Some(sqlx::SqliteConnection::connect(&config.database.db_string).await?)
-    } else {
-        None
+    Ok(Outcome::Copied {
+        path: recorded.to_path_buf(),
+        size,
+        digests,
+    })
+}
+
+/// Copy `input` to `destination` through a temporary file in the same
+/// directory, renamed into place once complete. A failed copy therefore
+/// never leaves a truncated file under the destination's name, and nothing
+/// is ever written through a symlink sitting at the destination.
+fn write_atomically(
+    hasher: &mut Hasher,
+    input: &File,
+    input_meta: &fs::Metadata,
+    destination: &Path,
+    sync: bool,
+    read_back: bool,
+) -> std::result::Result<(u64, Digests), hasher::Error> {
+    let name = destination
+        .file_name()
+        .ok_or_else(|| io::Error::other("destination has no file name"))?;
+    let directory = match destination.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
     };
+    fs::create_dir_all(directory)?;
 
-    let copied_count = if source.is_file() {
-        let dest_path = if dest.is_dir() {
-            dest.join(source.file_name().unwrap())
-        } else {
-            dest.to_path_buf()
-        };
+    let mut temp_name = std::ffi::OsString::from(".");
+    temp_name.push(name);
+    temp_name.push(format!(".{}.hasher-tmp", std::process::id()));
+    let temp = TempFile(directory.join(temp_name));
 
-        copy_and_hash_file(source, &dest_path, &args, config, &mut db_conn).await?;
-        1
-    } else {
-        // Get absolute paths without the \\?\ prefix on Windows
-        let base_source = if source.is_absolute() {
-            source.to_path_buf()
-        } else {
-            std::env::current_dir()?.join(source)
-        };
-        let base_dest = if dest.is_absolute() {
-            dest.to_path_buf()
-        } else {
-            std::env::current_dir()?.join(dest)
-        };
-        copy_directory(&base_source, &base_dest, &args, config, &mut db_conn).await?
-    };
+    // `create_new` refuses to open anything that already exists. The file
+    // is private until it is complete: a copy of a file only its owner may
+    // read must not be readable by others while it is being written.
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let output = options.open(&temp.0)?;
+    let result = hasher.copy(input, &output)?;
+    // A source that changed mid-copy leaves the destination untouched.
+    ensure_unchanged(input, input_meta, result.0)?;
 
-    info!("Successfully copied {} files", copied_count);
+    // Best effort: not every filesystem supports these.
+    let _ = output.set_permissions(copied_permissions(input_meta));
+    if let Ok(modified) = input_meta.modified() {
+        let _ = output.set_modified(modified);
+    }
+    // The data has to be on the disk before the file takes the destination's
+    // name: otherwise a crash shortly after could leave an empty or partial
+    // file there, with its hash already recorded. This is also where a disk
+    // that failed to take the data says so.
+    if sync {
+        output.sync_all()?;
+    }
+    drop(output);
+    if read_back {
+        let reread = File::open(&temp.0)?;
+        drop_cache(&reread);
+        if hasher.hash_reader(&reread)? != result {
+            return Err(
+                io::Error::other("the copy read back differs from what was written").into(),
+            );
+        }
+    }
+
+    fs::rename(&temp.0, destination)?;
+    temp.keep();
+    if sync {
+        sync_directory(directory);
+    }
+    Ok(result)
+}
+
+/// Ask the system to forget its cached copy of `file`, so that reading it
+/// comes from the disk rather than from the memory it was just written
+/// from. Only a request, and only made where it exists.
+fn drop_cache(file: &File) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: the descriptor is open for the duration of the call, and
+        // the call takes no pointers.
+        unsafe {
+            libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = file;
+}
+
+/// Make a rename in `directory` durable, where directories can be synced.
+fn sync_directory(directory: &Path) {
+    #[cfg(unix)]
+    if let Ok(handle) = File::open(directory) {
+        let _ = handle.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = directory;
+}
+
+/// The source's permissions without set-user-ID, set-group-ID and sticky
+/// bits: the copy belongs to whoever runs the copy, and must not become a
+/// set-user-ID program of theirs.
+fn copied_permissions(source: &fs::Metadata) -> fs::Permissions {
+    #[allow(unused_mut)]
+    let mut permissions = source.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        permissions.set_mode(permissions.mode() & 0o777);
+    }
+    permissions
+}
+
+/// Fail if `file` no longer looks the way it did when `before` was taken, or
+/// if a different number of bytes was read from it.
+fn ensure_unchanged(
+    file: &File,
+    before: &fs::Metadata,
+    bytes_read: u64,
+) -> std::result::Result<(), hasher::Error> {
+    let after = file.metadata()?;
+    if after.len() != before.len()
+        || after.modified().ok() != before.modified().ok()
+        || bytes_read != before.len()
+    {
+        return Err(hasher::Error::FileChanged);
+    }
     Ok(())
+}
+
+/// Removes the file when dropped, unless told to keep it.
+struct TempFile(PathBuf);
+
+impl TempFile {
+    fn keep(self) {
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Why `destination` can be taken to already hold `source`'s data, if it can.
+fn same_contents(
+    source: &Path,
+    destination: &Path,
+    sizes_only: bool,
+) -> std::result::Result<Option<&'static str>, hasher::Error> {
+    if fs::metadata(source)?.len() != fs::metadata(destination)?.len() {
+        return Ok(None);
+    }
+    if sizes_only {
+        return Ok(Some("size match"));
+    }
+    let mut hasher = Hasher::new([Algorithm::parse("sha256")?]);
+    let (_, ours) = hasher.hash_file(source)?;
+    let (_, theirs) = hasher.hash_file(destination)?;
+    Ok((ours == theirs).then_some("hash match"))
+}
+
+/// `path` made absolute with symlinks resolved, as far as it exists.
+fn resolve(path: &Path) -> io::Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    let mut existing = absolute.as_path();
+    let mut rest = Vec::new();
+    loop {
+        if let Ok(resolved) = existing.canonicalize() {
+            return Ok(rest
+                .iter()
+                .rev()
+                .fold(resolved, |path, name| path.join(name)));
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_os_string());
+                existing = parent;
+            }
+            _ => return Ok(absolute),
+        }
+    }
 }

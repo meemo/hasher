@@ -1,0 +1,29 @@
+[package]
+name = "hasher-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+hasher = { path = "..", default-features = false }
+
+# Not part of the main package's workspace.
+[workspace]
+
+[[bin]]
+name = "names"
+path = "fuzz_targets/names.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "chunks"
+path = "fuzz_targets/chunks.rs"
+test = false
+doc = false
+bench = false

@@ -1,331 +1,219 @@
+//! `hasher verify`: check files against their recorded hashes.
+
+use std::collections::HashMap;
+use std::io::ErrorKind;
+use std::ops::ControlFlow;
 use std::path::Path;
 
-use log::{error, info, warn};
-use serde_json::Value;
-use sqlx::Connection;
+use hasher::{Algorithm, Hasher};
+use serde_json::json;
 
-use crate::compression::{self, CompressionAlgorithm};
-use crate::configuration::{Config, HasherVerifyArgs};
-use crate::database::{get_all_paths, get_file_hashes};
-use crate::utils::Error;
-use hasher::{HashConfig, Hasher};
+use super::{hash_path, print_json, Tally};
+use crate::cli::VerifyArgs;
+use crate::config::Settings;
+use crate::db::{Database, Record};
+use crate::error::{Failure, Result};
+use crate::pool;
 
-fn extract_stored_hashes(
-    stored_hashes: &[(String, (usize, Vec<u8>))],
-) -> (bool, bool, Vec<u8>, Vec<u8>, usize) {
-    let stored_size = stored_hashes
-        .first()
-        .map(|(_, (size, _))| *size)
-        .unwrap_or_default();
-    let mut found_crc32 = false;
-    let mut found_sha256 = false;
-    let mut stored_crc32 = Vec::new();
-    let mut stored_sha256 = Vec::new();
-
-    for (name, (_, hash)) in stored_hashes {
-        match name.as_str() {
-            "crc32" => {
-                found_crc32 = true;
-                stored_crc32 = hash.clone();
-            }
-            "sha256" => {
-                found_sha256 = true;
-                stored_sha256 = hash.clone();
-            }
-            _ => {}
-        }
-    }
-
-    (
-        found_crc32,
-        found_sha256,
-        stored_crc32,
-        stored_sha256,
-        stored_size,
-    )
+enum Verdict {
+    Valid,
+    Mismatch {
+        algorithm: String,
+        stored: Vec<u8>,
+        current: Vec<u8>,
+        current_size: u64,
+    },
+    Missing,
+    /// The record holds no hash that can be checked.
+    NoHashes,
+    Error(String),
 }
 
-fn extract_current_hashes(current_hashes: &[(&str, Vec<u8>)]) -> (Vec<u8>, Vec<u8>) {
-    let mut current_crc32 = Vec::new();
-    let mut current_sha256 = Vec::new();
+pub fn run(mut args: VerifyArgs, settings: &Settings) -> Result<Tally> {
+    settings.command_defaults.apply_to_verify(&mut args);
+    let mut db = Database::open(&settings.database, &settings.table, false, false)?;
+    let records = latest_per_path(db.records()?, &args);
+    drop(db);
+    log::info!("verifying {} files", records.len());
 
-    for (name, hash) in current_hashes {
-        match *name {
-            "crc32" => current_crc32 = hash.clone(),
-            "sha256" => current_sha256 = hash.clone(),
-            _ => {}
-        }
-    }
+    // Everything recorded is checked unless algorithms were named.
+    let only: Option<&[Algorithm]> = settings
+        .algorithms_explicit
+        .then_some(&settings.algorithms[..]);
+    let threads = settings.threads_per_file();
+    let mut tally = Tally::default();
+    let mut fatal: Option<Failure> = None;
+    let mut old_crc32 = false;
 
-    (current_crc32, current_sha256)
-}
-
-fn validate_hashes(
-    found_crc32: bool,
-    found_sha256: bool,
-    current_crc32: &[u8],
-    current_sha256: &[u8],
-    stored_crc32: &[u8],
-    stored_sha256: &[u8],
-) -> Option<(String, Vec<u8>, Vec<u8>)> {
-    if !found_crc32 || !found_sha256 {
-        return None;
-    }
-
-    if current_crc32 != stored_crc32 {
-        return Some((
-            "crc32".to_string(),
-            current_crc32.to_vec(),
-            stored_crc32.to_vec(),
-        ));
-    }
-
-    if current_sha256 != stored_sha256 {
-        return Some((
-            "sha256".to_string(),
-            current_sha256.to_vec(),
-            stored_sha256.to_vec(),
-        ));
-    }
-
-    None
-}
-
-fn build_verification_json(
-    path: &Path,
-    current_size: Option<usize>,
-    stored_size: usize,
-    failed_hash: Option<(String, Vec<u8>, Vec<u8>)>,
-    is_missing: bool,
-) -> String {
-    let is_valid = failed_hash.is_none() && !is_missing;
-    let path_str = path.display().to_string();
-
-    let stored_hash = failed_hash
-        .as_ref()
-        .map(|(_, _, stored)| hex::encode(stored))
-        .unwrap_or_else(|| hex::encode(&Vec::new()));
-
-    // This is ugly because I want the output to be in a consistent order
-    let (current_part, algorithm_part) = if is_missing {
-        (
-            format!(
-                r#""current":{{"path":"{}","size":{},"hash":"file not found"}}"#,
-                path_str, stored_size
-            ),
-            r#","algorithm":"file not found""#.to_string(),
-        )
-    } else if let Some((ref algorithm, ref current, _)) = failed_hash {
-        (
-            format!(
-                r#""current":{{"path":"{}","size":{},"hash":"{}"}}"#,
-                path_str,
-                current_size.unwrap_or_default(),
-                hex::encode(current)
-            ),
-            format!(r#","algorithm":"{}""#, algorithm),
-        )
-    } else {
-        (String::new(), String::new())
-    };
-
-    format!(
-        r#"{{"valid":{},"original":{{"path":"{}","size":{},"hash":"{}"}}{}{}}}"#,
-        is_valid,
-        path_str,
-        stored_size,
-        stored_hash,
-        if !current_part.is_empty() {
-            format!(",{}", current_part)
-        } else {
-            String::new()
+    pool::run(
+        settings.jobs,
+        records.into_iter(),
+        |record| {
+            let verdict = check(&record, only, settings.decompress, threads);
+            (record, verdict)
         },
-        algorithm_part
-    )
-}
-
-async fn _hash_compressed_file(
-    file_path: &Path,
-    args: &HasherVerifyArgs,
-) -> Result<(Option<usize>, (Vec<u8>, Vec<u8>)), Error> {
-    let mut hasher = Hasher::new(HashConfig {
-        crc32: true,
-        sha256: true,
-        ..Default::default()
-    });
-
-    let compressor = compression::get_compressor(
-        compression::CompressionType::Gzip,
-        args.hash_options.compression_level,
-    );
-    let compressed_data = if compressor.is_compressed_path(file_path) {
-        tokio::fs::read(file_path).await?
-    } else if args.hash_options.hash_compressed {
-        let data = tokio::fs::read(file_path).await?;
-        compression::compress_bytes(
-            &data,
-            compression::CompressionType::Gzip,
-            args.hash_options.compression_level,
-        )
-        .map_err(Error::from)?
-    } else {
-        return _hash_file(file_path).await;
-    };
-
-    if args.hash_options.hash_both {
-        // Hash both compressed and decompressed states
-        let comp_hashes = hasher.hash_single_buffer(&compressed_data)?;
-        let comp_result = extract_current_hashes(&comp_hashes);
-
-        let decompressed =
-            compression::decompress_bytes(&compressed_data, compression::CompressionType::Gzip)?;
-        let decomp_hashes = hasher.hash_single_buffer(&decompressed)?;
-        let decomp_result = extract_current_hashes(&decomp_hashes);
-
-        // Return the compressed result if hash_compressed is true, otherwise return decompressed
-        if args.hash_options.hash_compressed {
-            Ok((Some(compressed_data.len()), comp_result))
-        } else {
-            Ok((Some(decompressed.len()), decomp_result))
-        }
-    } else if args.hash_options.decompress || args.hash_options.hash_uncompressed {
-        // Only hash decompressed state - applies for both decompress and hash_uncompressed
-        let decompressed =
-            compression::decompress_bytes(&compressed_data, compression::CompressionType::Gzip)?;
-        let hashes = hasher.hash_single_buffer(&decompressed)?;
-        Ok((Some(decompressed.len()), extract_current_hashes(&hashes)))
-    } else {
-        // Only hash compressed state
-        let hashes = hasher.hash_single_buffer(&compressed_data)?;
-        Ok((Some(compressed_data.len()), extract_current_hashes(&hashes)))
-    }
-}
-
-async fn _hash_file(path: &Path) -> Result<(Option<usize>, (Vec<u8>, Vec<u8>)), Error> {
-    let mut hasher = Hasher::new(HashConfig {
-        crc32: true,
-        sha256: true,
-        ..Default::default()
-    });
-    info!("Verifying {}", path.display());
-    let (size, hashes) = hasher.hash_file(path)?;
-    Ok((Some(size), extract_current_hashes(&hashes)))
-}
-
-async fn verify_file(
-    path: &Path,
-    args: &HasherVerifyArgs,
-    db_conn: &mut sqlx::SqliteConnection,
-) -> Result<(bool, bool), Error> {
-    let stored_hashes = get_file_hashes(path, db_conn).await?;
-    let (found_crc32, found_sha256, stored_crc32, stored_sha256, stored_size) =
-        extract_stored_hashes(&stored_hashes);
-
-    if !found_crc32 || !found_sha256 {
-        warn!("Missing required hashes for {}", path.display());
-        return Ok((false, false));
-    }
-
-    let (current_size, current_hashes) = if !path.exists() {
-        // Check for gzipped version of the file
-        let gz_path = path.with_extension(format!(
-            "{}.gz",
-            path.extension().unwrap_or_default().to_string_lossy()
-        ));
-
-        if gz_path.exists() {
-            _hash_compressed_file(&gz_path, args).await?
-        } else {
-            info!("File not found: {}", path.display());
-            (None, (Vec::new(), Vec::new()))
-        }
-    } else {
-        let compressor = compression::get_compressor(
-            compression::CompressionType::Gzip,
-            args.hash_options.compression_level,
-        );
-
-        if compressor.is_compressed_path(path) || args.hash_options.hash_compressed {
-            _hash_compressed_file(path, args).await?
-        } else {
-            _hash_file(path).await?
-        }
-    };
-
-    let (current_crc32, current_sha256) = current_hashes;
-    let failed_hash = if current_size.is_none() {
-        Some(("crc32".to_string(), Vec::new(), stored_crc32))
-    } else {
-        validate_hashes(
-            found_crc32,
-            found_sha256,
-            &current_crc32,
-            &current_sha256,
-            &stored_crc32,
-            &stored_sha256,
-        )
-    };
-
-    let is_missing = current_size.is_none();
-    let has_mismatch = failed_hash.is_some() && !is_missing;
-
-    if has_mismatch || is_missing || !args.mismatches_only {
-        let output =
-            build_verification_json(path, current_size, stored_size, failed_hash, is_missing);
-
-        if args.hash_options.pretty_json {
-            if let Ok(parsed) = serde_json::from_str::<Value>(&output) {
-                println!("{}", serde_json::to_string_pretty(&parsed).unwrap());
+        |(record, verdict)| {
+            let valid = matches!(verdict, Verdict::Valid);
+            if let Verdict::Mismatch {
+                algorithm,
+                stored,
+                current,
+                ..
+            } = &verdict
+            {
+                old_crc32 |= is_old_crc32(algorithm, stored, current);
+            }
+            if valid {
+                tally.succeeded += 1;
             } else {
-                println!("{}", output);
+                tally.failed += 1;
             }
-        } else {
-            println!("{}", output);
-        }
-    }
 
-    Ok((is_missing, has_mismatch))
-}
-
-pub async fn execute(args: HasherVerifyArgs, config: &Config) -> Result<(), Error> {
-    info!("Starting verification");
-
-    let mut db_conn = sqlx::SqliteConnection::connect(&config.database.db_string).await?;
-    let mut processed_count = 0;
-    let mut missing_count = 0;
-    let mut mismatch_count = 0;
-    let mut error_count = 0;
-
-    let paths = get_all_paths(&mut db_conn).await?;
-
-    for path in paths {
-        match verify_file(&path, &args, &mut db_conn).await {
-            Ok((is_missing, has_mismatch)) => {
-                processed_count += 1;
-                if is_missing {
-                    missing_count += 1;
-                } else if has_mismatch {
-                    mismatch_count += 1;
+            if let Verdict::Error(message) = &verdict {
+                if settings.fail_fast {
+                    fatal = Some(Failure(format!("{}: {message}", record.path)));
+                    return ControlFlow::Break(());
+                }
+                if !settings.silent_failures {
+                    log::error!("{}: {message}", record.path);
                 }
             }
-            Err(e) => {
-                let err_msg = format!("Failed to verify {}: {}", path.display(), e);
-                error_count += 1;
-                if args.hash_options.fail_fast {
-                    return Err(e);
+            if !(valid && args.mismatches_only) {
+                if let Err(e) = print_json(&report(&record, &verdict), settings.pretty_json) {
+                    fatal = Some(e);
+                    return ControlFlow::Break(());
                 }
-                if !args.hash_options.silent_failures {
-                    error!("{}", err_msg);
-                }
-                continue;
             }
-        }
-    }
-
-    info!(
-        "Processed {} files: {} missing, {} mismatched, {} errors",
-        processed_count, missing_count, mismatch_count, error_count
+            ControlFlow::Continue(())
+        },
     );
 
-    Ok(())
+    if let Some(e) = fatal {
+        return Err(e);
+    }
+    if old_crc32 {
+        log::warn!("{OLD_CRC32_NOTE}");
+    }
+    if tally.failed > 0 {
+        log::error!(
+            "{} of {} files failed verification",
+            tally.failed,
+            tally.succeeded + tally.failed
+        );
+    } else {
+        log::info!("all {} files verified", tally.succeeded);
+    }
+    Ok(tally)
+}
+
+/// A file hashed several times has several rows; the newest one is what the
+/// file should look like now. Rows from before `hashed_at` existed count as
+/// oldest, and among equals the later row wins.
+fn latest_per_path(records: Vec<Record>, args: &VerifyArgs) -> Vec<Record> {
+    let wanted = |record: &Record| {
+        args.paths.is_empty()
+            || args
+                .paths
+                .iter()
+                .any(|prefix| Path::new(&record.path).starts_with(prefix))
+    };
+
+    let mut latest: HashMap<String, Record> = HashMap::new();
+    for record in records.into_iter().filter(wanted) {
+        match latest.get(&record.path) {
+            Some(kept) if kept.hashed_at > record.hashed_at => {}
+            _ => {
+                latest.insert(record.path.clone(), record);
+            }
+        }
+    }
+    let mut records: Vec<Record> = latest.into_values().collect();
+    records.sort_by(|a, b| a.path.cmp(&b.path));
+    records
+}
+
+fn check(record: &Record, only: Option<&[Algorithm]>, decompress: bool, threads: usize) -> Verdict {
+    let expected: Vec<&(Algorithm, Vec<u8>)> = record
+        .hashes
+        .iter()
+        .filter(|(algorithm, _)| only.is_none_or(|only| only.contains(algorithm)))
+        .collect();
+    if expected.is_empty() {
+        return Verdict::NoHashes;
+    }
+
+    let mut hasher = Hasher::new(expected.iter().map(|(a, _)| a.clone())).with_threads(threads);
+    let (current_size, digests) = match hash_path(&mut hasher, Path::new(&record.path), decompress)
+    {
+        Ok(result) => result,
+        Err(hasher::Error::Io(e)) if e.kind() == ErrorKind::NotFound => return Verdict::Missing,
+        Err(e) => return Verdict::Error(e.to_string()),
+    };
+
+    for (algorithm, stored) in expected {
+        let current = digests.get(algorithm.name()).unwrap_or_default();
+        if current != stored.as_slice() {
+            return Verdict::Mismatch {
+                algorithm: algorithm.name().to_string(),
+                stored: stored.clone(),
+                current: current.to_vec(),
+                current_size,
+            };
+        }
+    }
+    Verdict::Valid
+}
+
+const OLD_CRC32_NOTE: &str =
+    "stored crc32 is in the byte order used before 0.9; convert the table, see docs/database.md";
+
+/// Whether a crc32 mismatch is a row written before 0.9, which stored the
+/// value least significant byte first. Such a row still fails: accepting
+/// both orders would double the chance of a 32-bit checksum passing by
+/// accident. This only explains the failure.
+fn is_old_crc32(algorithm: &str, stored: &[u8], current: &[u8]) -> bool {
+    algorithm == "crc32" && stored.len() == 4 && stored.iter().rev().eq(current.iter())
+}
+
+fn report(record: &Record, verdict: &Verdict) -> serde_json::Value {
+    let path = &record.path;
+    match verdict {
+        Verdict::Valid => json!({ "valid": true, "file_path": path }),
+        Verdict::Mismatch {
+            algorithm,
+            stored,
+            current,
+            current_size,
+        } => {
+            let mut report = json!({
+                "valid": false,
+                "file_path": path,
+                "reason": "mismatch",
+                "algorithm": algorithm,
+                "original": { "size": record.size, "hash": hex::encode(stored) },
+                "current": { "size": current_size, "hash": hex::encode(current) },
+            });
+            if is_old_crc32(algorithm, stored, current) {
+                report["note"] = OLD_CRC32_NOTE.into();
+            }
+            report
+        }
+        Verdict::Missing => json!({
+            "valid": false,
+            "file_path": path,
+            "reason": "file not found",
+            "original": { "size": record.size },
+        }),
+        Verdict::NoHashes => json!({
+            "valid": false,
+            "file_path": path,
+            "reason": "no hashes to check",
+        }),
+        Verdict::Error(message) => json!({
+            "valid": false,
+            "file_path": path,
+            "reason": "error",
+            "error": message,
+        }),
+    }
 }

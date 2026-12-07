@@ -28,3 +28,9 @@ __pycache__/
 
 # Other
 *.patch
+
+# Fuzzing
+fuzz/target/
+fuzz/corpus/
+fuzz/artifacts/
+fuzz/Cargo.lock

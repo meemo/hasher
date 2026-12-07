@@ -1,66 +1,83 @@
 [package]
 name = "hasher"
-description = "Multithreaded simultaneous hashing utility"
-version = "0.8.18"
+description = "Hash files with many algorithms in a single read, and keep the results in a database"
+version = "0.9.0"
 edition = "2021"
+rust-version = "1.94"
+license = "Apache-2.0"
 readme = "README.md"
+repository = "https://github.com/meemo/hasher"
+keywords = ["hash", "checksum", "digest", "integrity", "cli"]
+categories = ["command-line-utilities", "cryptography", "filesystem"]
+exclude = ["fuzz/"]
 
-[lib]
-name = "hasher"
-path = "src/lib.rs"
-
-[[bin]]
-name = "hasher"
-path = "src/main.rs"
+[features]
+default = ["sqlite", "postgres", "mysql"]
+# Database backends. Any combination works; with none, only JSON output is available.
+# Only the bundled SQLite itself: no extension loading.
+sqlite = ["sqlx/sqlite-bundled"]
+postgres = ["sqlx/postgres", "sqlx/tls-rustls"]
+mysql = ["sqlx/mysql", "sqlx/tls-rustls"]
 
 [dependencies]
-crc32fast = "1.4.2"
-md2 = "0.10.2"
-md4 = "0.10.2"
-md-5 = "0.10.6"
-sha1 = "0.10.6"
-sha2 = "0.10.8"
-sha3 = "0.10.8"
-blake2 = "0.10.6"
-belt-hash = "0.1.1"
-whirlpool = "0.10.4"
-tiger = "0.2.1"
-streebog = "0.10.2"
-ripemd = "0.1.3"
-fsb = "0.1.3"
-sm3 = "0.4.2"
-gost94 = "0.10.4"
-groestl = "0.10.1"
-shabal = "0.4.1"
-digest = "0.10.7"
-hex = "0.4.3"
-log = "0.4.25"
-env_logger = "0.11.6"
-walkdir = "2.5.0"
-serde = "1.0.217"
-serde_derive = "1.0.217"
-serde_json = "1.0.137"
-chrono = "0.4.39"
-toml = "0.8.19"
-clap-verbosity-flag = "3.0.2"
-futures = "0.3.31"
-flate2 = "1.0.35"
+# Hash functions: RustCrypto (digest 0.11 generation)
+digest = "0.11"
+md2 = "0.11"
+md4 = "0.11"
+md-5 = "0.11"
+sha1 = "0.11"
+sha2 = "0.11"
+sha3 = "0.12"
+blake2 = "0.11"
+belt-hash = "0.2"
+bash-hash = "0.1"
+whirlpool = "0.11"
+tiger = "0.3"
+streebog = "0.11"
+ripemd = "0.2"
+fsb = "0.2"
+sm3 = "0.5"
+gost94 = "0.11"
+groestl = "0.11"
+kupyna = "0.1"
+shabal = "0.5"
+jh = "0.2"
+skein = "0.2"
+ascon-hash256 = "0.1"
+# Extendable-output functions
+shake = "0.1"
+turboshake = "0.7"
+k12 = "0.5"
+ascon-xof128 = "0.2"
+blake3 = { version = "1", features = ["traits-preview"] }
+# Checksums and fast non-cryptographic hashes
+crc32fast = "1"
+crc = "3"
+adler2 = "2"
+xxhash-rust = { version = "0.8", features = ["xxh32", "xxh64", "xxh3"] }
 
-[dependencies.clap]
-version = "4.5.26"
-features = ["derive"]
+# Command line program
+clap = { version = "4", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+toml = "0.8"
+walkdir = "2"
+flate2 = "1"
+hex = "0.4"
+log = "0.4"
+env_logger = { version = "0.11", default-features = false }
+tokio = { version = "1", features = ["rt"] }
+sqlx = { version = "0.9", default-features = false, features = ["any", "runtime-tokio"] }
 
-[dependencies.tokio]
-version = "1.43.0"
-features = ["rt-multi-thread", "macros", "time", "fs", "io-util"]
-
-[dependencies.sqlx]
-version = "0.8.3"
-features = ["sqlite", "runtime-async-std-rustls"]
-
-[dependencies.reqwest]
-version = "0.12.12"
-features = ["stream", "rustls-tls"]
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
-tempfile = "3.15.0"
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+
+# Unoptimized hash functions are slow enough to make the tests crawl.
+[profile.dev.package."*"]
+opt-level = 3
